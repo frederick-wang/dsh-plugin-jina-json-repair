@@ -248,3 +248,131 @@ test("finds the schema when the server prefix differs", async () => {
 	assert.equal(out.at(-1).reason.kind, "tool-calls");
 	assert.deepEqual(JSON.parse(out[0].block.arguments), { url: "https://example.com" });
 });
+
+test("repairs INVALID_TOOL_ARGUMENTS from llm-deepseek with real dual search_web payload", async () => {
+	const rawBad =
+		'{"num": 10, "query": Chrome scroll anchoring page not at top browser zoom 150% bug}';
+	const rawGood =
+		'{"num": 10, "query": "browser zoom page load scroll position not top scroll anchoring CSS"}';
+	const invalidFinish = {
+		type: "finish",
+		reason: {
+			kind: "error",
+			failure: {
+				code: "INVALID_TOOL_ARGUMENTS",
+				message: `Tool call "mcp__jina__search_web": Unexpected token 'C', ..." "query": Chrome scr"... is not valid JSON\n\nReceived arguments:\n${rawBad}`,
+			},
+		},
+	};
+	const out = await collect([
+		toolEnd(0, "mcp__jina__search_web", rawBad),
+		toolEnd(1, "mcp__jina__search_web", rawGood),
+		invalidFinish,
+	]);
+	assert.equal(out.at(-1).reason.kind, "tool-calls");
+	const ends = out.filter((chunk) => chunk.type === "block-end");
+	assert.equal(ends.length, 2);
+	assert.deepEqual(JSON.parse(ends[0].block.arguments), {
+		num: 10,
+		query: "Chrome scroll anchoring page not at top browser zoom 150% bug",
+	});
+	assert.deepEqual(JSON.parse(ends[1].block.arguments), {
+		num: 10,
+		query: "browser zoom page load scroll position not top scroll anchoring CSS",
+	});
+});
+
+test("repairs delta-only INVALID_TOOL_ARGUMENTS from llm-pi-ai without block-end", async () => {
+	const usageChunk = { type: "usage", usage: { inputTokens: 10, outputTokens: 5 } };
+	const invalidFinish = {
+		type: "finish",
+		reason: {
+			kind: "error",
+			failure: {
+				code: "INVALID_TOOL_ARGUMENTS",
+				message: 'Tool call "mcp__jina__search_web": Unexpected token \'C\' is not valid JSON',
+			},
+		},
+	};
+	const chunks = [
+		{ type: "block-start", index: 0, blockType: "tool-call" },
+		{
+			type: "tool-call-delta",
+			index: 0,
+			id: "call_0",
+			name: "mcp__jina__search_web",
+			argumentsDelta: '{"num": 10, "query": ',
+		},
+		{
+			type: "tool-call-delta",
+			index: 0,
+			id: "call_0",
+			argumentsDelta: "Chrome scroll anchoring bug}",
+		},
+		toolEnd(1, "mcp__jina__search_web", '{"num": 5, "query": "ok"}'),
+		usageChunk,
+		invalidFinish,
+	];
+	const out = await collect(chunks);
+	assert.equal(out.at(-1).reason.kind, "tool-calls");
+	assert.ok(out.includes(usageChunk));
+	const ends = out.filter((chunk) => chunk.type === "block-end");
+	assert.deepEqual(
+		ends.map((chunk) => chunk.index),
+		[0, 1],
+	);
+	assert.deepEqual(JSON.parse(ends[0].block.arguments), {
+		num: 10,
+		query: "Chrome scroll anchoring bug",
+	});
+	assert.deepEqual(JSON.parse(ends[1].block.arguments), { num: 5, query: "ok" });
+});
+
+test("passes delta-only llm-pi-ai failures through without synthesizing block-end", async () => {
+	const invalidFinish = {
+		type: "finish",
+		reason: {
+			kind: "error",
+			failure: {
+				code: "INVALID_TOOL_ARGUMENTS",
+				message: 'Tool call "bash": Unexpected token \'l\' is not valid JSON',
+			},
+		},
+	};
+	const chunks = [
+		{ type: "block-start", index: 0, blockType: "tool-call" },
+		{
+			type: "tool-call-delta",
+			index: 0,
+			id: "call_0",
+			name: "bash",
+			argumentsDelta: '{"command": ls -la}',
+		},
+		invalidFinish,
+	];
+	assert.deepEqual(await collect(chunks), chunks);
+});
+
+test("refuses to swallow INVALID_TOOL_ARGUMENTS when a sibling tool-call block is incomplete", async () => {
+	const invalidFinish = {
+		type: "finish",
+		reason: {
+			kind: "error",
+			failure: {
+				code: "INVALID_TOOL_ARGUMENTS",
+				message: 'Tool call "bash": empty arguments',
+			},
+		},
+	};
+	const chunks = [
+		toolEnd(0, "mcp__jina__search_web", '{"query": hello world}'),
+		{ type: "block-start", index: 1, blockType: "tool-call" },
+		invalidFinish,
+	];
+	const out = await collect(chunks);
+	assert.equal(out.at(-1), invalidFinish);
+	assert.deepEqual(
+		out.filter((chunk) => chunk.type === "block-end"),
+		[chunks[0]],
+	);
+});

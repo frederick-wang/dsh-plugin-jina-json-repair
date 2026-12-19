@@ -6,7 +6,7 @@
 
 ## 问题
 
-dsh 的 DeepSeek 适配器在流结束时逐个解析 `tool_use` 块。累积的 `partial_json` 不是合法 JSON 时，它抛 `MALFORMED_RESPONSE: DeepSeek Messages stream: tool input is invalid JSON`，整个 turn 就此结束，工具根本没跑。
+dsh 的模型适配器（`llm-deepseek` 与 `llm-pi-ai`）在流结束时校验每个工具调用块的参数。累积的 JSON 不是合法对象时，它会抛出 `INVALID_TOOL_ARGUMENTS`（旧版 dsh 为 `MALFORMED_RESPONSE: DeepSeek Messages stream: tool input is invalid JSON`），整个 turn 就此结束，工具根本没跑。
 
 坏字节是模型吐出来的，不是 dsh 拼的。网关自己存的那份响应里也是同样的损坏。典型样本：
 
@@ -36,9 +36,9 @@ dsh plugin --profile dsh-tui add ./dsh-plugin-jina-json-repair
 
 ## 做了什么
 
-插件监听 `llm/stream` 这个 waterfall，也就是 provider 适配器和会话日志之间的接缝。它把每个 tool-call 的 `block-end` 扣住，等 `finish` 到了再一起放行。文本和思考的 delta 全程直通，正常流式输出不受影响。
+插件监听 `llm/stream` 这个 waterfall，也就是 provider 适配器和会话日志之间的接缝。它把每个 tool-call 的 `block-end` 扣住，等 `finish` 到了再一起放行，同时在内存里记录 `tool-call-delta` 分片，以兼容 `llm-pi-ai` 这类在参数非法时跳过 `block-end` 的适配器。文本、思考和 tool-call delta 全程直通，正常流式输出不受影响。
 
-`finish` 是 `MALFORMED_RESPONSE` 且消息里带 tool-input 那句时，它对目标工具扣住的参数跑 `jsonrepair`，再用请求自带的 schema 验一遍：
+`finish` 是 `INVALID_TOOL_ARGUMENTS`（或旧版带 tool-input 报错文案的 `MALFORMED_RESPONSE`）时，它对目标工具的参数跑 `jsonrepair`，再用请求自带的 schema 验一遍：
 
 - 必填键都在
 - 声明过的属性类型对
@@ -80,7 +80,7 @@ pnpm install
 pnpm test
 ```
 
-21 个测试覆盖直通、修复、拒绝、顺序、中断、schema 查找和自定义名单。用的是 Node 自带的测试运行器，不需要访问 provider。
+25 个测试覆盖直通、修复（`INVALID_TOOL_ARGUMENTS`、旧版 `MALFORMED_RESPONSE` 以及无 `block-end` 的 `llm-pi-ai` 流）、拒绝、顺序、中断、schema 查找和自定义名单。用的是 Node 自带的测试运行器，不需要访问 provider。
 
 要对着真实 provider 试，把 `DEEPSEEK_BASE_URL` 指向一个会吐坏 `input_json_delta` 的本地服务，然后比较挂插件和不挂的差别。最小 fixture 几十行 `node:http` 就够。
 

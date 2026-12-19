@@ -1,11 +1,13 @@
 /**
  * Repair malformed jina tool-call arguments before they reach the session.
  *
- * dsh's DeepSeek adapter parses each tool_use `partial_json` when the stream
- * closes. If that parse fails it throws MALFORMED_RESPONSE and the whole turn
- * dies, even though the tool never ran. The failure comes from the model, not
- * from the harness: the gateway's own copy of the response carries the same
- * broken bytes.
+ * dsh's adapters validate each completed tool-call block when the stream
+ * closes. If the accumulated JSON is not a valid object they fail with
+ * `INVALID_TOOL_ARGUMENTS` (older dsh versions used `MALFORMED_RESPONSE:
+ * DeepSeek Messages stream: tool input is invalid JSON`) and the whole turn
+ * ends before any tool runs. The failure comes from the model, not from the
+ * harness: the gateway's own copy of the response carries the same broken
+ * bytes.
  *
  * The damage is narrow in practice. Across 62 tools only read_url and
  * search_web declare a required parameter as `anyOf: [string, array]`, and
@@ -18,13 +20,16 @@
  * repairs the stream instead and leaves the schema alone.
  *
  * A tool-call block-end is held until `finish` arrives. Blocks are small and
- * adjacent to finish, so the delay is invisible. Text and reasoning deltas
- * pass through untouched.
+ * adjacent to finish, so the delay is invisible. Text, reasoning, and
+ * tool-call deltas pass through untouched; deltas are also tracked in memory
+ * so adapters like `llm-pi-ai` that skip `block-end` on `INVALID_TOOL_ARGUMENTS`
+ * can still be repaired cleanly.
  *
  * The error is only swallowed when every tool-call block in the message ends
  * up valid. If any block cannot be repaired, the original failure goes out
- * unchanged and the normal retry policy takes over. Executing a tool with
- * arguments nobody validated is the one outcome worth avoiding.
+ * unchanged (without synthesizing missing block-ends) and the normal retry
+ * policy takes over. Executing a tool with arguments nobody validated is the
+ * one outcome worth avoiding.
  *
  * A repaired turn loses its replayState, so its thinking blocks go back to the
  * provider without a signature. DeepSeek accepts unsigned thinking (verified
@@ -39,6 +44,14 @@ export const name = "jina-json-repair";
 const DEFAULT_TOOLS = ["read_url", "search_web"];
 
 const INVALID_TOOL_JSON = "tool input is invalid JSON";
+
+function isInvalidToolJsonFailure(failure) {
+	if (failure?.code === "INVALID_TOOL_ARGUMENTS") return true;
+	return (
+		failure?.code === "MALFORMED_RESPONSE" &&
+		String(failure.message ?? "").includes(INVALID_TOOL_JSON)
+	);
+}
 
 function toolSuffix(fullName) {
 	return fullName.includes("__") ? fullName.slice(fullName.lastIndexOf("__") + 2) : fullName;
@@ -172,15 +185,46 @@ export async function* repairStream(inner, options, config = {}, log = () => {})
 	}
 	const schemaFor = (toolName) => schemas.get(toolName) ?? bySuffix.get(toolSuffix(toolName));
 
+	const seenOrder = [];
+	const seenSet = new Set();
+	const noteIndex = (index) => {
+		if (!seenSet.has(index)) {
+			seenSet.add(index);
+			seenOrder.push(index);
+		}
+	};
+	const partials = new Map();
 	const held = new Map();
 	const flush = function* () {
 		for (const chunk of held.values()) yield chunk;
 		held.clear();
+		partials.clear();
 	};
 
 	try {
 		for await (const chunk of inner) {
+			if (chunk?.type === "block-start" && chunk.blockType === "tool-call") {
+				noteIndex(chunk.index);
+				yield chunk;
+				continue;
+			}
+			if (chunk?.type === "tool-call-delta") {
+				noteIndex(chunk.index);
+				if (!held.has(chunk.index)) {
+					let partial = partials.get(chunk.index);
+					if (!partial) {
+						partial = { id: "", name: "", arguments: "" };
+						partials.set(chunk.index, partial);
+					}
+					if (typeof chunk.id === "string" && chunk.id.length > 0) partial.id = chunk.id;
+					if (typeof chunk.name === "string" && chunk.name.length > 0) partial.name = chunk.name;
+					partial.arguments += chunk.argumentsDelta ?? "";
+				}
+				yield chunk;
+				continue;
+			}
 			if (chunk?.type === "block-end" && chunk.block?.type === "tool-call") {
+				noteIndex(chunk.index);
 				held.set(chunk.index, chunk);
 				continue;
 			}
@@ -190,15 +234,32 @@ export async function* repairStream(inner, options, config = {}, log = () => {})
 			}
 
 			const failure = chunk.reason?.kind === "error" ? chunk.reason.failure : undefined;
-			const repairable =
-				failure?.code === "MALFORMED_RESPONSE" &&
-				String(failure.message ?? "").includes(INVALID_TOOL_JSON) &&
-				held.size > 0;
+			const repairable = isInvalidToolJsonFailure(failure) && seenOrder.length > 0;
 
 			if (repairable) {
 				const repaired = new Map();
 				let ok = true;
-				for (const [index, entry] of held) {
+				for (const index of seenOrder) {
+					let entry = held.get(index);
+					if (!entry) {
+						const partial = partials.get(index);
+						if (partial && partial.id && partial.name) {
+							entry = {
+								type: "block-end",
+								index,
+								block: {
+									type: "tool-call",
+									id: partial.id,
+									name: partial.name,
+									arguments: partial.arguments,
+								},
+							};
+						} else {
+							ok = false;
+							log("incomplete tool-call block");
+							break;
+						}
+					}
 					const toolName = entry.block.name ?? "";
 					let args = entry.block.arguments ?? "";
 					if (toolMatches(toolName, patterns)) {
@@ -230,6 +291,7 @@ export async function* repairStream(inner, options, config = {}, log = () => {})
 				if (ok) {
 					for (const entry of repaired.values()) yield entry;
 					held.clear();
+					partials.clear();
 					yield { type: "finish", reason: { kind: "tool-calls" } };
 					return;
 				}

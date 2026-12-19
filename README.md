@@ -6,7 +6,7 @@ Repairs malformed tool-call arguments from the jina MCP tools `read_url` and `se
 
 ## The problem
 
-dsh's DeepSeek adapter parses each `tool_use` block when the stream closes. If the accumulated `partial_json` is not valid JSON, it throws `MALFORMED_RESPONSE: DeepSeek Messages stream: tool input is invalid JSON` and the whole turn ends. The tool never ran.
+dsh's adapters (`llm-deepseek` and `llm-pi-ai`) validate each completed tool-call block when the stream closes. If the accumulated JSON is not a valid object, they fail with `INVALID_TOOL_ARGUMENTS` (older dsh versions threw `MALFORMED_RESPONSE: DeepSeek Messages stream: tool input is invalid JSON`) and the whole turn ends. The tool never ran.
 
 The bad bytes come from the model, not from dsh. The gateway's own copy of the response has the same damage. A typical sample:
 
@@ -36,9 +36,9 @@ Restart dsh afterwards. Plugins mount at boot.
 
 ## What it does
 
-The plugin listens on the `llm/stream` waterfall, the seam between the provider adapter and the session log. It holds each tool-call `block-end` until `finish` arrives. Text and reasoning deltas pass through immediately, so normal streaming is unaffected.
+The plugin listens on the `llm/stream` waterfall, the seam between the provider adapter and the session log. It holds each tool-call `block-end` until `finish` arrives, and tracks `tool-call-delta` fragments in memory for adapters like `llm-pi-ai` that omit `block-end` on invalid arguments. Text, reasoning, and tool-call deltas pass through immediately, so normal streaming is unaffected.
 
-When the finish is `MALFORMED_RESPONSE` with the tool-input message, it runs `jsonrepair` on the held arguments of each target tool and validates the result against the schema from the request:
+When the finish is `INVALID_TOOL_ARGUMENTS` (or legacy `MALFORMED_RESPONSE` with the tool-input message), it runs `jsonrepair` on each target tool's arguments and validates the result against the schema from the request:
 
 - required keys are present
 - declared property types match
@@ -82,7 +82,7 @@ pnpm install
 pnpm test
 ```
 
-Twenty-one tests cover passthrough, repair, refusal, ordering, aborts, schema lookup, and custom target lists. The suite uses Node's built-in runner and needs no provider access.
+Twenty-five tests cover passthrough, repair (`INVALID_TOOL_ARGUMENTS`, legacy `MALFORMED_RESPONSE`, and delta-only `llm-pi-ai` streams), refusal, ordering, aborts, schema lookup, and custom target lists. The suite uses Node's built-in runner and needs no provider access.
 
 To test against a real provider, point `DEEPSEEK_BASE_URL` at a local server that emits a broken `input_json_delta` and compare with and without the plugin mounted. A minimal fixture is a few dozen lines of `node:http`.
 
